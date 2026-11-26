@@ -7,21 +7,43 @@ def 总览() -> dict:
         def c(sql: str) -> int:
             return conn.execute(sql).fetchone()[0]
 
-        return {
+        out = {
             "开关版本": c("SELECT COUNT(*) FROM 开关版本"),
             "分桶规": c("SELECT COUNT(*) FROM 分桶规 WHERE 状态='生效'"),
             "下发票": c("SELECT COUNT(*) FROM 下发票"),
             "已下发": c("SELECT COUNT(*) FROM 下发票 WHERE 状态='已下发'"),
             "超时收口": c("SELECT COUNT(*) FROM 下发票 WHERE 状态='超时收口'"),
+            "已重发": c("SELECT COUNT(*) FROM 下发票 WHERE 状态='已重发'"),
             "已晋升": c("SELECT COUNT(*) FROM 下发票 WHERE 状态='已晋升'"),
             "回读证": c("SELECT COUNT(*) FROM 回读证"),
             "确认回读": c("SELECT COUNT(*) FROM 回读证 WHERE 结果='确认'"),
             "命运条": c("SELECT COUNT(*) FROM 命运账"),
+            "纪元票": c("SELECT COUNT(*) FROM 截止纪元票表"),
             "最近贯验通过": bool(
                 (conn.execute(
                     "SELECT 是否通过 FROM 轨贯验 ORDER BY 编号 DESC LIMIT 1"
                 ).fetchone() or [0])[0]
             ),
+        }
+        return out
+    finally:
+        conn.close()
+
+
+def 纪元总览() -> dict:
+    from app.modules import 截止纪元票 as 纪元
+
+    conn = 连接()
+    try:
+        return {
+            "纪元票": conn.execute("SELECT COUNT(*) FROM 截止纪元票表").fetchone()[0],
+            "生效": conn.execute(
+                "SELECT COUNT(*) FROM 截止纪元票表 WHERE 状态='生效'"
+            ).fetchone()[0],
+            "重发": conn.execute(
+                "SELECT COUNT(*) FROM 截止纪元票表 WHERE 重发票号!=''"
+            ).fetchone()[0],
+            "valid": all(r["valid"] for r in 纪元.纪元清单(conn)),
         }
     finally:
         conn.close()

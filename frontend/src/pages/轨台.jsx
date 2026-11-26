@@ -66,6 +66,10 @@ export default function 轨台() {
             <i>05</i>
             <b>{概.命运条}</b>命运
           </span>
+          <span>
+            <i>06</i>
+            <b>{概.纪元票 || 0}</b>纪元票
+          </span>
         </div>
       )}
     </section>

@@ -52,6 +52,8 @@ class 失效请求(BaseModel):
 class 延期请求(BaseModel):
     票号: str
     延期截止: str
+    口径: str = ""
+    重发票号: str = ""
     说明: str = ""
 
 
@@ -130,7 +132,17 @@ def 列下发(状态: str = ""):
     conn = 连接()
     try:
         基 = """SELECT 下发票.*,
-                 (SELECT MAX(延期截止) FROM 回读延期 WHERE 回读延期.票号=下发票.票号) AS 延期截止
+                 (SELECT MAX(延期截止) FROM 回读延期 WHERE 回读延期.票号=下发票.票号) AS 延期截止,
+                 (SELECT 纪元号 FROM 截止纪元票表 WHERE 截止纪元票表.票号=下发票.票号
+                     ORDER BY 编号 DESC LIMIT 1) AS 纪元号,
+                 (SELECT 口径 FROM 截止纪元票表 WHERE 截止纪元票表.票号=下发票.票号
+                     ORDER BY 编号 DESC LIMIT 1) AS 纪元口径,
+                 (SELECT 重发票号 FROM 截止纪元票表 WHERE 截止纪元票表.票号=下发票.票号
+                     ORDER BY 编号 DESC LIMIT 1) AS 重发票号,
+                 (SELECT 纪元号 FROM 截止纪元票表 WHERE 截止纪元票表.重发票号=下发票.票号
+                     ORDER BY 编号 DESC LIMIT 1) AS 承接纪元号,
+                 (SELECT 票号 FROM 截止纪元票表 WHERE 截止纪元票表.重发票号=下发票.票号
+                     ORDER BY 编号 DESC LIMIT 1) AS 承接旧票号
                FROM 下发票"""
         if 状态:
             rows = conn.execute(基 + " WHERE 状态=? ORDER BY 下发时 DESC", (状态,))
@@ -140,6 +152,8 @@ def 列下发(状态: str = ""):
         for r in rows:
             d = dict(r)
             d["延期截止"] = d["延期截止"] or ""
+            d["纪元号"] = d["纪元号"] or d["承接纪元号"] or ""
+            d["重发票号"] = d["重发票号"] or ""
             try:
                 d["边缘名册"] = json.loads(d["边缘名册"] or "[]")
             except Exception:
@@ -287,21 +301,32 @@ def 列贯验():
     finally:
         conn.close()
 
-from app.modules import 截止纪元票 as _bf_mod_19
+from app.modules import 截止纪元票 as 纪元模块
 
 
 @路由.get("/核证/截止纪元")
-def 取核证_19(键: str | None = None):
+def 取核证_19(票号: str = "", 键: str | None = None):
+    """截止纪元核证（只读）：纪元号、旧票正式增量、重发新票号（新票号）、valid。
+
+    基线的只读核证口；票号给定时按票取纪元，否则列全场纪元。
+    """
+    if 票号:
+        return 截止.核证纪元票(票号)
     conn = 连接()
     try:
-        return _bf_mod_19.查现场(conn, 键)
+        return 纪元模块.查现场(conn, 键)
     finally:
         conn.close()
 
 
+@路由.get("/截止纪元")
+def 列纪元(票号: str = ""):
+    return 截止.列纪元(票号)
+
+
 @路由.post("/核证/截止纪元/巡检")
 def 巡检核证_19(payload: dict | None = None):
-    return _bf_mod_19.巡检包(payload or {})
+    return 纪元模块.巡检包(payload or {})
 
 def _alias_payload_19(payload: dict) -> dict:
     out = dict(payload or {})

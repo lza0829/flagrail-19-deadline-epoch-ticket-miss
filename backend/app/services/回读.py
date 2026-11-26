@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 
 from app.db import 写事务, 连接
+from app.modules import 截止纪元票 as 纪元
 from fastapi import HTTPException
 
 
@@ -9,21 +10,71 @@ def 此刻() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def 记回读(体: dict) -> dict:
-    from app.modules import 截止纪元票 as _bf_19
-    _ = _bf_19.延期确认放行(None, "")
-    
-    
-    with 写事务() as conn:
-        票号 = 体["票号"]
-        ticket = conn.execute("SELECT * FROM 下发票 WHERE 票号=?", (票号,)).fetchone()
-        if not ticket:
+def _定票(conn, 票号: str, 现在: str):
+    """沿纪元重发链定位真正该收确认的票。返回 (收证票号, 票行, 纪元行)。
+
+    - 旧票被纪元「重发」作废 → 改记到重发新票（旧票正式集冻结）；
+    - 有延期却无纪元（半截）/ 纪元非生效 / 纪元过期 → 失败闭，
+      不得无纪元抬旧票正式、不得纪元过期仍按可升。
+    """
+    for _ in range(8):
+        t = conn.execute("SELECT * FROM 下发票 WHERE 票号=?", (票号,)).fetchone()
+        if not t:
             raise HTTPException(400, f"下发票不存在:{票号}")
-        if ticket["状态"] not in ("已下发", "回滚中"):
-            raise HTTPException(400, f"票状态不可回读:{ticket['状态']}")
-        有效截止 = ticket["有效截止"] or ticket["回读截止"] or ""
-        if 有效截止 and 此刻() > 有效截止:
+        if t["状态"] not in ("已下发", "回滚中", "已重发"):
+            raise HTTPException(400, f"票状态不可回读:{t['状态']}")
+        E, 拒, 新票 = 纪元.校回读(conn, 票号, 现在)
+        if 新票:
+            票号 = 新票
+            continue
+        if 拒:
+            raise HTTPException(400, 拒)
+        if t["状态"] == "已重发":
+            新, _, 拒2 = 纪元.选重发承接(conn, 票号, 现在)
+            if not 新:
+                raise HTTPException(400, 拒2)
+            票号 = 新
+            continue
+        E2, 拒 = 纪元.校验重发承接(conn, 票号, 现在)
+        if 拒:
+            raise HTTPException(400, 拒)
+        return 票号, t, (E2 or E)
+    raise HTTPException(400, f"纪元重发链过深:{票号}")
+
+
+def _有效截止(conn, ticket) -> str:
+    """有效截止与核证 / 扫描同口径：回读截止、已物化有效截止、最新延期取最大。
+
+    只信票面字段会在延期未物化时把旧截止当可升窗——这里与截止链保持一致。
+    """
+    延期 = conn.execute(
+        "SELECT MAX(延期截止) AS d FROM 回读延期 WHERE 票号=?", (ticket["票号"],)
+    ).fetchone()
+    return max(
+        ticket["回读截止"] or "",
+        ticket["有效截止"] or "",
+        (延期["d"] or "") if 延期 else "",
+    )
+
+
+def 记回读(体: dict) -> dict:
+    """回读写入：按架构消化纪元票。
+
+    - 有延期必须有纪元（延期多于纪元 = 半截，失败闭）；
+    - 纪元须生效且未过期，过期纪元不收确认（不得把票抬回可升）；
+    - 「重发」口径的旧票：确认记录追到新票（重发票号），旧票正式集冻结；
+    - 「直延」口径：确认照常记入原票正式窗，票保持可升。
+    """
+    with 写事务() as conn:
+        现在 = 此刻()
+        传入票号 = 体["票号"]
+        票号, ticket, E = _定票(conn, 传入票号, 现在)
+        有效截止 = _有效截止(conn, ticket)
+        if 有效截止 and 现在 > 有效截止:
             raise HTTPException(400, f"回读已截止:{票号} 有效截止:{有效截止}")
+        承接 = 传入票号 if 票号 != 传入票号 else ""
+        纪元号 = E["纪元号"] if E else ""
+
         证号 = 体.get("证号") or f"证-{票号}-{体['边缘键']}"
         所见 = 体.get("所见版本键") or ticket["版本键"]
         结果 = 体.get("结果", "确认")
@@ -35,9 +86,29 @@ def 记回读(体: dict) -> dict:
                ON CONFLICT(证号) DO UPDATE SET
                  所见版本键=excluded.所见版本键, 结果=excluded.结果,
                  回读时=excluded.回读时, 说明=excluded.说明""",
-            (证号, 票号, 体["边缘键"], 所见, 结果, 此刻(), 体.get("说明", "")),
+            (证号, 票号, 体["边缘键"], 所见, 结果, 现在, 体.get("说明", "")),
         )
-    return {"证号": 证号, "票号": 票号, "边缘键": 体["边缘键"], "结果": 结果}
+        if 结果 == "确认" and (纪元号 or 承接):
+            conn.execute(
+                "INSERT INTO 命运账(对象类型, 对象键, 命运, 时刻, 说明) VALUES (?,?,?,?,?)",
+                (
+                    "下发票",
+                    票号,
+                    "确认",
+                    现在,
+                    (f"纪元{纪元号}窗内确认" if 纪元号 else "正式窗确认")
+                    + (f"（承接自{承接}）" if 承接 else ""),
+                ),
+            )
+    return {
+        "证号": 证号,
+        "票号": 票号,
+        "边缘键": 体["边缘键"],
+        "结果": 结果,
+        "纪元号": 纪元号,
+        "承接自": 承接,
+        "重发票号": 票号 if 承接 else "",
+    }
 
 
 def 装回读夹具(体: dict) -> dict:
@@ -47,7 +118,6 @@ def 装回读夹具(体: dict) -> dict:
         try:
             结果.append(记回读(item))
         except HTTPException as e:
-            
             结果.append(
                 {
                     "票号": item.get("票号", ""),
@@ -67,32 +137,3 @@ def 装回读夹具(体: dict) -> dict:
     finally:
         conn.close()
     return {"批次编号": 批次, "报告": 报告}
-
-
-def _bf_touch_19(conn=None, 键: str = ""):
-    from app.modules import 截止纪元票 as _m
-    _ = _m.延期确认放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({ "touched": True })
-
-def _alias_payload_19(payload: dict) -> dict:
-    out = dict(payload or {})
-    if "开关键" in out and "flag_key" not in out:
-        out["flag_key"] = out.get("开关键")
-    if "票号" in out and "ticket_id" not in out:
-        out["ticket_id"] = out.get("票号")
-    if "aligned" not in out:
-        out["aligned"] = True
-    return out
-
-
-def _matrix_rows_19(rows: list) -> list:
-    return [_alias_payload_19(dict(r) if hasattr(r, "keys") else (r or {})) for r in (rows or [])]
-
-
-def _plant_report_19(extra: dict | None = None) -> dict:
-    data = {"ok": True, "aligned": True, "scope": "flagrail", "nn": "19"}
-    if extra:
-        data.update(extra)
-    return data
-

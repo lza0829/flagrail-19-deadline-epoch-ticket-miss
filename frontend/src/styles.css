@@ -234,6 +234,32 @@ button.信 {
 }
 button.信:hover { background: #0c7a73 }
 
+input.入, select.入 {
+  background: rgba(255,255,255,0.72);
+  border: 1px solid var(--线);
+  border-radius: 2px;
+  padding: 0.5rem 0.7rem;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--墨);
+  min-width: 12rem;
+}
+input.入:focus, select.入:focus {
+  outline: none;
+  border-color: var(--信);
+  box-shadow: 0 0 0 2px var(--信底);
+}
+pre.码 {
+  background: rgba(11, 39, 64, 0.05);
+  border-left: 3px solid var(--败);
+  padding: 0.75rem 0.95rem;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--败);
+}
+
 table {
   width: 100%;
   border-collapse: collapse;

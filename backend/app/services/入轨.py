@@ -9,8 +9,6 @@ def 此刻() -> str:
 
 
 def 入一批(体: dict) -> dict:
-    from app.modules import 截止纪元票 as _bf_19
-    _ = _bf_19.延期确认放行(None, "")
     批次 = 体.get("批次编号") or f"入轨-{此刻()}"
     版本们 = 体.get("版本") or []
     conn = 连接()
@@ -44,11 +42,6 @@ def 入一批(体: dict) -> dict:
         conn.close()
 
 
-def _bf_touch_19(conn=None, 键: str = ""):
-    from app.modules import 截止纪元票 as _m
-    _ = _m.延期确认放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({ "touched": True })
 
 def _alias_payload_19(payload: dict) -> dict:
     out = dict(payload or {})

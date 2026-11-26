@@ -5,7 +5,14 @@ from app.db import 连接
 建表 = """
 CREATE TABLE IF NOT EXISTS 截止纪元票表 (
   编号 INTEGER PRIMARY KEY AUTOINCREMENT,
-  票号 TEXT, 纪元号 TEXT, 旧截止 TEXT, 新截止 TEXT, 重发票号 TEXT,
+  票号 TEXT NOT NULL,
+  纪元号 TEXT NOT NULL DEFAULT '',
+  旧截止 TEXT NOT NULL DEFAULT '',
+  新截止 TEXT NOT NULL DEFAULT '',
+  重发票号 TEXT NOT NULL DEFAULT '',
+  口径 TEXT NOT NULL DEFAULT '直延',
+  旧票确认基线 INTEGER NOT NULL DEFAULT 0,
+  状态 TEXT NOT NULL DEFAULT '生效',
   时刻 TEXT NOT NULL DEFAULT '',
   载荷 TEXT NOT NULL DEFAULT '{}'
 );
@@ -97,6 +104,7 @@ CREATE TABLE IF NOT EXISTS 空桩 (
     "回读齐套策略": "全边缘确认才可晋升",
     "回读截止秒": "86400",
     "最大延期次数": "1",
+    "纪元口径": "直延",
     "骨架": "开关版本入轨→分桶灰度下发→回读确认→失效/回滚互证",
 }
 
@@ -131,10 +139,97 @@ def _迁移下发票(conn) -> None:
     conn.execute("UPDATE 下发票 SET 有效截止=回读截止 WHERE 有效截止='' AND 回读截止!=''")
 
 
+def _迁移纪元票(conn) -> None:
+    """老库补列 + 为存量延期回填纪元票。
+
+    上一版只有 `回读延期` 没有纪元账；升级后这些延期若无纪元票即被判半截。
+    以「直延」口径按延期先后回填：旧截止取前一段有效截止，新截止取该延期截止，
+    旧票确认基线取当下正式确认数。只对完全没有纪元的票回填，幂等。
+    """
+    已有 = {r["name"] for r in conn.execute("PRAGMA table_info(截止纪元票表)")}
+    补 = [
+        ("纪元号", "TEXT NOT NULL DEFAULT ''"),
+        ("旧截止", "TEXT NOT NULL DEFAULT ''"),
+        ("新截止", "TEXT NOT NULL DEFAULT ''"),
+        ("重发票号", "TEXT NOT NULL DEFAULT ''"),
+        ("口径", "TEXT NOT NULL DEFAULT '直延'"),
+        ("旧票确认基线", "INTEGER NOT NULL DEFAULT 0"),
+        ("状态", "TEXT NOT NULL DEFAULT '生效'"),
+        ("时刻", "TEXT NOT NULL DEFAULT ''"),
+        ("载荷", "TEXT NOT NULL DEFAULT '{}'"),
+        ("说明", "TEXT NOT NULL DEFAULT ''"),
+    ]
+    for 列, 型 in 补:
+        if 列 not in 已有:
+            conn.execute(f"ALTER TABLE 截止纪元票表 ADD COLUMN {列} {型}")
+
+    口径 = (conn.execute("SELECT 值 FROM 站规 WHERE 键='纪元口径'").fetchone() or ["直延"])[0]
+    if 口径 not in ("直延", "重发"):
+        口径 = "直延"
+    for r in conn.execute(
+        """SELECT DISTINCT 回读延期.票号 FROM 回读延期
+           WHERE NOT EXISTS (SELECT 1 FROM 截止纪元票表 WHERE 截止纪元票表.票号=回读延期.票号)"""
+    ).fetchall():
+        票号 = r["票号"]
+        票 = conn.execute("SELECT * FROM 下发票 WHERE 票号=?", (票号,)).fetchone()
+        if not 票:
+            continue
+        基线 = conn.execute(
+            "SELECT COUNT(*) FROM 回读证 WHERE 票号=? AND 结果='确认'", (票号,)
+        ).fetchone()[0]
+        截止段 = 票["回读截止"] or ""
+        延们 = conn.execute(
+            "SELECT 延期截止, 记时 FROM 回读延期 WHERE 票号=? ORDER BY 编号", (票号,)
+        ).fetchall()
+        现在 = 此刻()
+        for i, 延 in enumerate(延们):
+            新截止 = 延["延期截止"] or ""
+            if not 新截止:
+                continue
+            末段 = i == len(延们) - 1
+            状态 = "生效"
+            if not 末段:
+                状态 = "被续"
+            elif 票["状态"] != "已下发" or (新截止 and 现在 > 新截止):
+                状态 = "过期"
+            序号 = i + 1
+            conn.execute(
+                """INSERT INTO 截止纪元票表
+                   (票号, 纪元号, 旧截止, 新截止, 重发票号, 口径, 旧票确认基线, 状态, 时刻, 说明)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    票号,
+                    f"纪-{票号}-{序号}",
+                    截止段,
+                    新截止,
+                    "",
+                    口径,
+                    基线,
+                    状态,
+                    延["记时"] or 现在,
+                    "升级回填：存量延期补纪元票",
+                ),
+            )
+            截止段 = 新截止
+
+    # 回填后把有效截止物化到最新延期截止，避免升级瞬间出现「假已下发可升」
+    conn.execute(
+        """UPDATE 下发票 SET 有效截止 = (
+             SELECT MAX(延期截止) FROM 回读延期 WHERE 回读延期.票号 = 下发票.票号
+           )
+           WHERE 状态='已下发'
+             AND EXISTS (SELECT 1 FROM 回读延期 WHERE 回读延期.票号 = 下发票.票号)
+             AND 有效截止 < (
+             SELECT MAX(延期截止) FROM 回读延期 WHERE 回读延期.票号 = 下发票.票号
+           )"""
+    )
+
+
 def 初始化库() -> None:
     conn = 连接()
     conn.executescript(建表)
     _迁移下发票(conn)
+    _迁移纪元票(conn)
     for k, v in 默认站规.items():
         conn.execute("INSERT OR IGNORE INTO 站规(键, 值) VALUES (?, ?)", (k, v))
     for name in [
@@ -150,6 +245,9 @@ def 初始化库() -> None:
     
     conn.execute(
         "INSERT OR IGNORE INTO 空桩(名, 状态) VALUES (?, '已落地')", ("回读截止收口",)
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO 空桩(名, 状态) VALUES (?, '已落地')", ("截止纪元票",)
     )
     conn.commit()
     conn.close()

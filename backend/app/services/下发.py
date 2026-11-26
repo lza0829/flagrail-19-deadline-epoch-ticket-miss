@@ -1,7 +1,8 @@
 import json
 from datetime import datetime, timedelta, timezone
 
-from app.db import 连接
+from app.db import 写事务, 连接
+from app.modules import 截止纪元票
 from fastapi import HTTPException
 
 
@@ -18,10 +19,8 @@ def _默认截止(conn) -> str:
 
 
 def 下一票(体: dict) -> dict:
-    from app.modules import 截止纪元票 as _bf_19
-    _ = _bf_19.延期确认放行(None, "")
-    conn = 连接()
-    try:
+    """下发：票号若被纪元占用（重发新票 / 旧票已重发作废）则失败闭，不得绕过纪元。"""
+    with 写事务() as conn:
         版本键 = 体["版本键"]
         桶键 = 体["桶键"]
         票号 = 体.get("票号") or f"票-{版本键}-{桶键}"
@@ -38,7 +37,15 @@ def 下一票(体: dict) -> dict:
         已 = conn.execute("SELECT * FROM 下发票 WHERE 票号=?", (票号,)).fetchone()
         if 已 and 已["状态"] == "已下发":
             return {"票号": 票号, "状态": "已下发", "幂等": True, "回读截止": 已["回读截止"]}
-        
+        if 已 and 已["状态"] == "已重发":
+            raise HTTPException(400, f"旧票已被纪元重发作废，不得再下发:{票号}")
+        占用 = 截止纪元票.纪元By新票(conn, 票号)
+        if 占用:
+            raise HTTPException(
+                400, f"票号已被纪元{占用['纪元号']}占用为重发新票:{票号}"
+            )
+        现在 = 此刻()
+
         回读截止 = 体.get("回读截止") or _默认截止(conn)
         名册 = 体.get("边缘名册") or []
         if isinstance(名册, str):
@@ -51,7 +58,7 @@ def 下一票(体: dict) -> dict:
                  回读截止=excluded.回读截止, 有效截止=excluded.有效截止,
                  边缘名册=excluded.边缘名册""",
             (
-                票号, ver["开关键"], 版本键, 桶键, "已下发", 此刻(), 1,
+                票号, ver["开关键"], 版本键, 桶键, "已下发", 现在, 1,
                 体.get("说明", ""), 回读截止, 回读截止,
                 json.dumps(名册, ensure_ascii=False),
             ),
@@ -59,10 +66,7 @@ def 下一票(体: dict) -> dict:
         conn.execute(
             "UPDATE 开关版本 SET 状态='灰度中' WHERE 版本键=?", (版本键,)
         )
-        conn.commit()
-        return {"票号": 票号, "状态": "已下发", "幂等": False, "回读截止": 回读截止}
-    finally:
-        conn.close()
+    return {"票号": 票号, "状态": "已下发", "幂等": False, "回读截止": 回读截止}
 
 
 def 装下发夹具(体: dict) -> dict:
@@ -83,11 +87,6 @@ def 装下发夹具(体: dict) -> dict:
     return {"批次编号": 批次, "报告": 报告}
 
 
-def _bf_touch_19(conn=None, 键: str = ""):
-    from app.modules import 截止纪元票 as _m
-    _ = _m.延期确认放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({ "touched": True })
 
 def _alias_payload_19(payload: dict) -> dict:
     out = dict(payload or {})

@@ -9,8 +9,6 @@ def 此刻() -> str:
 
 
 def 写桶(体: dict) -> dict:
-    from app.modules import 截止纪元票 as _bf_19
-    _ = _bf_19.延期确认放行(None, "")
     conn = 连接()
     try:
         桶键 = 体["桶键"]
@@ -31,8 +29,3 @@ def 写桶(体: dict) -> dict:
         conn.close()
 
 
-def _bf_touch_19(conn=None, 键: str = ""):
-    from app.modules import 截止纪元票 as _m
-    _ = _m.延期确认放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({ "touched": True })
